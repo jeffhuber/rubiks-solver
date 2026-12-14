@@ -1,11 +1,36 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Cube3D } from './Cube3D'
+import type { ViewCommand } from './Cube3D'
 import { CubeNet } from './CubeNet'
-import { SOLVED_STATE, validateState } from './cube'
+import { FACE_COLORS, FACES, SOLVED_STATE } from './cube'
 import type { Face } from './cube'
-import { loadImageToBuffer } from './imageLoader'
 import { describeMove, parseMove, stickerIndicesForFace } from './moves'
-import { parseNet } from './parser'
+import {
+  ArrowIcon,
+  ClearIcon,
+  GridIcon,
+  GuideIcon,
+  HomeIcon,
+  ShareIcon,
+  ShuffleIcon,
+  UndoIcon,
+} from './icons'
+import { PieceIcon } from './PieceIcon'
+import { RadialMenu } from './RadialMenu'
+import type { RadialItem } from './RadialMenu'
+import {
+  CENTER_FACELETS,
+  COLOR_NAMES,
+  SLOTS,
+  UNKNOWN,
+  analyze,
+  blankState,
+  checkPaint,
+  clearSlot,
+  remainingByColor,
+  setFacelet,
+  setSlot,
+} from './pieces'
 import { decodeStateFromHash, shareUrl } from './share'
 import {
   applyMoves,
@@ -16,6 +41,15 @@ import {
   solveTight,
   terminateSolver,
 } from './solver'
+import {
+  applyColor,
+  buildMenu,
+  colorsFromClicked,
+  knownPieceCount,
+  nextGuidedTarget,
+  nextUnknown,
+} from './stickerMenu'
+import type { MenuModel, MenuTarget } from './stickerMenu'
 import './App.css'
 
 type SolverStatus = 'initializing' | 'ready'
@@ -23,6 +57,7 @@ type SolveError = { message: string }
 type PlaySpeed = 'slow' | 'normal' | 'fast'
 type SolveMode = 'fast' | 'tight'
 type TightInfo = { baseline: number; current: number }
+type MenuState = MenuTarget & { viaKeyboard?: boolean }
 
 const SPEED_MS: Record<PlaySpeed, number> = {
   slow: 1500,
@@ -38,8 +73,31 @@ const TIGHT_DEADLINE_MS = 6000
  * background (~3s) so the next solve isn't penalised. */
 const TIGHT_HARD_TIMEOUT_MS = 9000
 
+/** Every sticker unknown except the centers (white up, green front). */
+const BLANK_STATE = blankState(SOLVED_STATE)
+
+const TOTAL_PIECES = SLOTS.length
+const HISTORY_LIMIT = 200
+
+/** Keyboard shortcuts for the brush. */
+const BRUSH_KEYS: Record<string, string> = {
+  w: 'U',
+  r: 'R',
+  g: 'F',
+  y: 'D',
+  o: 'L',
+  b: 'B',
+  e: UNKNOWN,
+}
+
+const EMPTY_SET: ReadonlySet<number> = new Set()
+
 const LS_MOVES_SAVED = 'rubiks-solver:moves-saved'
 const LS_TIGHT_COUNT = 'rubiks-solver:tight-count'
+
+function capitalize(s: string): string {
+  return s.charAt(0).toUpperCase() + s.slice(1)
+}
 
 function readNumber(key: string): number {
   const raw = typeof window !== 'undefined' ? localStorage.getItem(key) : null
@@ -48,16 +106,47 @@ function readNumber(key: string): number {
 }
 
 function readInitialState(): string {
-  if (typeof window === 'undefined') return SOLVED_STATE
-  return decodeStateFromHash(window.location.hash) ?? SOLVED_STATE
+  if (typeof window === 'undefined') return BLANK_STATE
+  return decodeStateFromHash(window.location.hash) ?? BLANK_STATE
+}
+
+function isTyping(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null
+  return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)
+}
+
+/** Arrow keys turn the view while editing (they step the solution later). */
+const VIEW_KEYS: Record<string, ViewCommand['kind']> = {
+  ArrowLeft: 'right',
+  ArrowRight: 'left',
+  ArrowUp: 'up',
+  ArrowDown: 'down',
 }
 
 function App() {
-  const [state, setState] = useState(readInitialState)
+  // `givens` is what the user entered, with '?' for unknown stickers.
+  // `state` adds every sticker the piece rules force; it's what's drawn
+  // and, once complete, what's solved.
+  const [givens, setGivens] = useState(readInitialState)
+  const analysis = useMemo(() => analyze(givens), [givens])
+  const state = analysis.filled
+  const [history, setHistory] = useState<string[]>([])
+  const [paint, setPaint] = useState<string>('U')
+  const [editHint, setEditHint] = useState<string | null>(null)
+  /** Radial menu, used by guided entry. */
+  const [menu, setMenu] = useState<MenuState | null>(null)
+  /** Givens to show instead of the real ones while hovering a menu option. */
+  const [preview, setPreview] = useState<string | null>(null)
+  /** Sticker under the pointer, in the net or on the 3D cube. */
+  const [hoverIndex, setHoverIndex] = useState<number | null>(null)
+  const [showNet, setShowNet] = useState(false)
+  const [viewCommand, setViewCommand] = useState<ViewCommand | null>(null)
+  function turnView(kind: ViewCommand['kind']) {
+    setViewCommand((c) => ({ kind, n: (c?.n ?? 0) + 1 }))
+  }
   const [solverStatus, setSolverStatus] = useState<SolverStatus>(
     isSolverReady() ? 'ready' : 'initializing',
   )
-  const [parseError, setParseError] = useState<string | null>(null)
   const [moves, setMoves] = useState<string[] | null>(null)
   const [solveMode, setSolveMode] = useState<SolveMode | null>(null)
   const [tightInfo, setTightInfo] = useState<TightInfo | null>(null)
@@ -71,7 +160,6 @@ function App() {
     movesSaved: readNumber(LS_MOVES_SAVED),
     tightCount: readNumber(LS_TIGHT_COUNT),
   })
-  const fileInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     initSolver().then(() => setSolverStatus('ready'))
@@ -89,11 +177,10 @@ function App() {
     solveBusyRef.current = solveBusy
   }, [solveBusy])
 
-  function setStateAndClearMoves(next: string) {
-    // If a solve is in flight when the cube state changes (random scramble,
-    // reset, sticker edit, paste, drop), terminate the worker so its result
-    // doesn't arrive later and overwrite the new state with stale moves.
-    // The worker re-spawns + re-inits transparently on the next solve.
+  function setStateAndClearMoves(next: string, record = true) {
+    // If a solve is in flight when the cube state changes, terminate the
+    // worker so its result doesn't arrive later and overwrite the new state
+    // with stale moves. The worker re-spawns + re-inits on the next solve.
     if (solveBusyRef.current) {
       terminateSolver()
       setSolveBusy(null)
@@ -101,7 +188,11 @@ function App() {
       setSolverStatus('initializing')
       initSolver().then(() => setSolverStatus('ready'))
     }
-    setState(next)
+    if (record && next !== givens) {
+      setHistory((h) => [...h.slice(-(HISTORY_LIMIT - 1)), givens])
+    }
+    setGivens(next)
+    setEditHint(null)
     setMoves(null)
     setSolveMode(null)
     setTightInfo(null)
@@ -110,92 +201,70 @@ function App() {
     setAutoPlay(false)
   }
 
-  async function handleFile(file: File) {
-    setParseError(null)
-    try {
-      const img = await loadImageToBuffer(file)
-      const result = parseNet(img)
-      if (!result.ok) {
-        setParseError(result.reason)
-        return
-      }
-      setStateAndClearMoves(result.state)
-    } catch (err) {
-      setParseError(err instanceof Error ? err.message : String(err))
-    }
+  /** Replace the whole cube (clear, scramble). */
+  function replaceCube(next: string) {
+    setMenu(null)
+    setPreview(null)
+    setStateAndClearMoves(next)
   }
 
-  // Paste image from clipboard (⌘V / Ctrl+V) anywhere on the page.
-  useEffect(() => {
-    function onPaste(e: ClipboardEvent) {
-      const items = e.clipboardData?.items
-      if (!items) return
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i]
-        if (item.type.startsWith('image/')) {
-          const file = item.getAsFile()
-          if (file) {
-            e.preventDefault()
-            handleFile(file)
-            return
-          }
-        }
-      }
-    }
-    window.addEventListener('paste', onPaste)
-    return () => window.removeEventListener('paste', onPaste)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  function undo() {
+    if (history.length === 0) return
+    setMenu(null)
+    setPreview(null)
+    setHistory((h) => h.slice(0, -1))
+    setStateAndClearMoves(history[history.length - 1], false)
+  }
 
-  // Drag-and-drop image upload anywhere on the page.
-  const [dragging, setDragging] = useState(false)
+  const editable = !moves && !solveBusy
+
+  // Keep the URL in sync so a reload (or copying the address bar) keeps
+  // the cube as entered.
   useEffect(() => {
-    let dragCount = 0
-    function onDragEnter(e: DragEvent) {
-      if (!e.dataTransfer?.types.includes('Files')) return
-      dragCount++
-      setDragging(true)
+    const hash = givens === BLANK_STATE ? '' : `#state=${givens}`
+    if (window.location.hash !== hash) {
+      window.history.replaceState(
+        null,
+        '',
+        window.location.pathname + window.location.search + hash,
+      )
     }
-    function onDragLeave() {
-      dragCount = Math.max(0, dragCount - 1)
-      if (dragCount === 0) setDragging(false)
+  }, [givens])
+
+  // Editing shortcuts: W R G Y O B pick the brush color, E the eraser,
+  // Cmd/Ctrl+Z undoes. (While the guided menu is open it has its own keys.)
+  const undoRef = useRef(undo)
+  useEffect(() => {
+    undoRef.current = undo
+  })
+  useEffect(() => {
+    if (!editable || menu) return
+    function onKey(e: KeyboardEvent) {
+      if (isTyping(e.target)) return
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault()
+        undoRef.current()
+        return
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return
+      const view = VIEW_KEYS[e.key]
+      if (view) {
+        e.preventDefault()
+        setViewCommand((c) => ({ kind: view, n: (c?.n ?? 0) + 1 }))
+        return
+      }
+      const next = BRUSH_KEYS[e.key.toLowerCase()]
+      if (next !== undefined) setPaint(next)
     }
-    function onDragOver(e: DragEvent) {
-      if (e.dataTransfer?.types.includes('Files')) e.preventDefault()
-    }
-    function onDrop(e: DragEvent) {
-      e.preventDefault()
-      dragCount = 0
-      setDragging(false)
-      const file = e.dataTransfer?.files?.[0]
-      if (file && file.type.startsWith('image/')) handleFile(file)
-    }
-    window.addEventListener('dragenter', onDragEnter)
-    window.addEventListener('dragleave', onDragLeave)
-    window.addEventListener('dragover', onDragOver)
-    window.addEventListener('drop', onDrop)
-    return () => {
-      window.removeEventListener('dragenter', onDragEnter)
-      window.removeEventListener('dragleave', onDragLeave)
-      window.removeEventListener('dragover', onDragOver)
-      window.removeEventListener('drop', onDrop)
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [editable, menu])
 
   // Keyboard nav through the solution.
   useEffect(() => {
     if (!moves) return
     function onKey(e: KeyboardEvent) {
-      const target = e.target as HTMLElement | null
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.isContentEditable)
-      ) {
-        return
-      }
+      if (isTyping(e.target)) return
       if (e.key === 'ArrowRight') {
         e.preventDefault()
         setAutoPlay(false)
@@ -226,17 +295,93 @@ function App() {
     return () => window.clearTimeout(id)
   }, [autoPlay, stepIndex, moves, playSpeed])
 
-  const validation = validateState(state)
-  const canSolve = validation.ok && solverStatus === 'ready' && !solveBusy
+  const canSolve = analysis.complete && solverStatus === 'ready' && !solveBusy
+  const solveBlockedReason = analysis.errors.length
+    ? analysis.errors[0].message
+    : analysis.unknownCount > 0
+      ? `${analysis.unknownCount} sticker${analysis.unknownCount === 1 ? '' : 's'} still unknown`
+      : null
 
   const displayState = moves ? applyMoves(state, moves.slice(0, stepIndex)) : state
   const upcomingMove =
     moves && stepIndex < moves.length ? parseMove(moves[stepIndex]) : null
   const highlight = upcomingMove ? stickerIndicesForFace(upcomingMove.face) : []
 
-  function handleStickerChange(index: number, nextFace: Face) {
-    setStateAndClearMoves(state.slice(0, index) + nextFace + state.slice(index + 1))
+  // ---- Brush ----
+
+  const remaining = useMemo(() => remainingByColor(state), [state])
+
+  // Which unknown stickers can't take the brush color right now (dimmed).
+  // Entered stickers can always be corrected; auto-filled ones are forced.
+  const blocked = useMemo(() => {
+    if (!editable || paint === UNKNOWN) return EMPTY_SET
+    const out = new Set<number>()
+    for (let i = 0; i < 54; i++) {
+      if (state[i] === UNKNOWN && !checkPaint(givens, i, paint).ok) out.add(i)
+    }
+    return out
+  }, [givens, state, paint, editable])
+
+  function handleStickerClick(index: number) {
+    if (!editable || menu) return
+    // Clicking a sticker you entered with the brush color clears it.
+    const next = givens[index] === paint ? UNKNOWN : paint
+    const check = checkPaint(givens, index, next)
+    if (!check.ok) {
+      setEditHint(check.reason)
+      return
+    }
+    setStateAndClearMoves(setFacelet(givens, index, next))
   }
+
+  // ---- Guided entry: the radial menu walks through every piece ----
+
+  function openMenu(target: MenuTarget, base: string = givens, viaKeyboard = false) {
+    setPreview(null)
+    setEditHint(null)
+    void base
+    setMenu({ ...target, viaKeyboard })
+  }
+
+  function startGuided(viaKeyboard = false) {
+    const t = nextGuidedTarget(givens, null)
+    if (!t) {
+      setEditHint('Every piece is already entered.')
+      return
+    }
+    openMenu(t, givens, viaKeyboard)
+  }
+
+  /** Move to the next piece that still needs input, or finish. */
+  function advanceGuided(next: string, fromSlot: number) {
+    const t = nextGuidedTarget(next, fromSlot)
+    if (t) openMenu(t, next, menu?.viaKeyboard)
+    else closeMenu()
+  }
+
+  function closeMenu() {
+    setMenu(null)
+    setPreview(null)
+  }
+
+  function pickColor(target: MenuTarget, color: string) {
+    const next = applyColor(givens, target, color)
+    setStateAndClearMoves(next)
+    const following = nextUnknown(next, target)
+    if (following === null) advanceGuided(next, target.slot)
+    else openMenu({ slot: target.slot, index: following }, next, menu?.viaKeyboard)
+  }
+
+  function pickPiece(target: MenuTarget, colors: string[]) {
+    const next = setSlot(givens, target.slot, colors)
+    setStateAndClearMoves(next)
+    advanceGuided(next, target.slot)
+  }
+
+  const menuModel = menu && editable ? buildMenu(givens, menu) : null
+  const knownPieces = useMemo(() => knownPieceCount(givens), [givens])
+
+  // ---- Solving ----
 
   async function handleSolveFast() {
     setSolveError(null)
@@ -292,7 +437,7 @@ function App() {
           if (saved > 0) bumpSavedTotals(saved)
         } else {
           setSolveError({
-            message: `Tight solve timed out after ${TIGHT_HARD_TIMEOUT_MS / 1000}s with no result. Try Solve (fast) or Random scramble.`,
+            message: `Tight solve timed out after ${TIGHT_HARD_TIMEOUT_MS / 1000}s with no result. Try Solve instead.`,
           })
         }
       }
@@ -347,7 +492,7 @@ function App() {
   }
 
   async function handleShare() {
-    const url = shareUrl(state)
+    const url = shareUrl(givens)
     try {
       await navigator.clipboard.writeText(url)
       setShareFeedback('Link copied!')
@@ -362,144 +507,331 @@ function App() {
     setStepIndex(next)
   }
 
+  function backToEditing() {
+    setMoves(null)
+    setSolveMode(null)
+    setTightInfo(null)
+    setStepIndex(0)
+    setAutoPlay(false)
+  }
+
+  // What the net shows: a hover preview while choosing, or the real cube.
+  const previewAnalysis = useMemo(() => (preview ? analyze(preview) : null), [preview])
+  const shown = editable ? (previewAnalysis ?? analysis) : null
+
+  // Shared by the net and the 3D cube, so both show the same focus.
+  const brushColor = paint === UNKNOWN ? null : FACE_COLORS[paint as Face]
+  const pieceHighlight = useMemo(
+    () => (menu ? new Set(SLOTS[menu.slot].facelets) : EMPTY_SET),
+    [menu],
+  )
+  const editingHover = editable && !menu ? hoverIndex : null
+
+  const decor = editable
+    ? {
+        activeIndex: menu ? menu.index : null,
+        hoverIndex: editingHover,
+        highlight: pieceHighlight,
+        blocked: menu ? EMPTY_SET : blocked,
+        errors: shown?.errorFacelets ?? EMPTY_SET,
+        auto: shown?.auto ?? EMPTY_SET,
+        locked: CENTER_FACELETS,
+        brushColor,
+      }
+    : undefined
+
+  const statusLine = !editable ? null : analysis.errors.length > 0 ? (
+    <div className="invalid">
+      <p>
+        {analysis.errors.length === 1
+          ? 'One problem to fix'
+          : `${analysis.errors.length} problems to fix`}{' '}
+        (outlined in pink):
+      </p>
+      <ul>
+        {analysis.errors.map((e, i) => (
+          <li key={i}>{e.message}</li>
+        ))}
+      </ul>
+    </div>
+  ) : analysis.unknownCount > 0 ? (
+    <p className="hint">
+      {analysis.unknownCount} sticker{analysis.unknownCount === 1 ? '' : 's'} left.
+      Tap a <span className="key-open">?</span> to paint it; dark hatched spots can't
+      take this color. Dotted stickers were filled in for you.
+    </p>
+  ) : (
+    <p className="valid">Valid, solvable cube.</p>
+  )
+
   return (
-    <main className={dragging ? 'dragging' : undefined}>
-      <header>
+    <main className="app">
+      <header className="topbar">
         <h1>RubikSolver</h1>
-        <p className="tagline">
-          Upload, paste, or drop an unfolded-net image of a scrambled cube — get a
-          step-by-step solution.
-        </p>
+        <div className="icon-bar">
+          <button
+            className="icon"
+            aria-label="Undo"
+            title="Undo (⌘Z)"
+            onClick={undo}
+            disabled={!editable || history.length === 0}
+          >
+            <UndoIcon />
+          </button>
+          <button
+            className="icon"
+            aria-label="Clear"
+            title="Clear every sticker except the centers"
+            onClick={() => replaceCube(BLANK_STATE)}
+            disabled={!editable || givens === BLANK_STATE}
+          >
+            <ClearIcon />
+          </button>
+          <button
+            className="icon"
+            aria-label="Random scramble"
+            title="Random scramble"
+            onClick={() => replaceCube(randomState())}
+            disabled={!editable}
+          >
+            <ShuffleIcon />
+          </button>
+          <button
+            className="icon"
+            aria-label="Share"
+            title="Copy a link to this exact cube"
+            onClick={handleShare}
+          >
+            <ShareIcon />
+          </button>
+          <button
+            className={`icon${showNet ? ' on' : ''}`}
+            aria-label="Flat view"
+            aria-pressed={showNet}
+            title="Show the flat (unfolded) view too"
+            onClick={() => setShowNet((v) => !v)}
+          >
+            <GridIcon />
+          </button>
+          <span
+            className={`status-dot status-${solverStatus}`}
+            role="status"
+            aria-live="polite"
+            title={solverStatus === 'ready' ? 'Solver ready' : 'Solver starting…'}
+          >
+            <span className="visually-hidden">
+              Solver: {solverStatus === 'ready' ? 'ready' : 'initializing…'}
+            </span>
+          </span>
+        </div>
       </header>
 
-      <section className="toolbar">
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept="image/*"
-          style={{ display: 'none' }}
-          onChange={(e) => {
-            const file = e.target.files?.[0]
-            if (file) handleFile(file)
-            e.target.value = ''
-          }}
-        />
-        <button onClick={() => fileInputRef.current?.click()}>Upload net image</button>
-        <button onClick={() => setStateAndClearMoves(randomState())}>Random scramble</button>
-        <button onClick={() => setStateAndClearMoves(SOLVED_STATE)}>Reset</button>
-        <button onClick={handleShare} title="Copy a link that reproduces this exact state">
-          Share
-        </button>
-        <span
-          className={`status status-${solverStatus}`}
-          role="status"
-          aria-live="polite"
-        >
-          Solver: {solverStatus === 'ready' ? 'ready' : 'initializing…'}
-        </span>
-      </section>
-
       {shareFeedback && (
-        <p className="share-feedback" role="status" aria-live="polite">
+        <p className="toast" role="status" aria-live="polite">
           {shareFeedback}
         </p>
       )}
-      {parseError && (
-        <p className="error" role="alert">
-          Image parse error: {parseError}
-        </p>
-      )}
 
-      <section className="cube-area">
-        <div className="cube-net">
-          <CubeNet
-            state={displayState}
-            editable={!moves && !solveBusy}
-            onChange={handleStickerChange}
-            highlightIndices={highlight}
+      <div className="stage">
+        <section className="viewport" aria-label="3D cube">
+          <Cube3D
+            state={shown ? shown.filled : displayState}
+            editable={editable && !menu}
+            onStickerClick={handleStickerClick}
+            onStickerHover={setHoverIndex}
+            focusIndex={menu ? menu.index : null}
+            viewCommand={viewCommand}
+            decor={decor}
           />
-        </div>
-        <div className="cube-3d">
-          <Cube3D state={displayState} />
-        </div>
-      </section>
-
-      {!moves && !solveBusy && (
-        <section className="validation">
-          {validation.ok ? (
-            <p className="valid">
-              Valid cube state — click any sticker to fix a wrong color. Tip: paste
-              (⌘V) or drop a net image anywhere on the page.
-            </p>
-          ) : (
-            <p className="invalid">Invalid: {validation.reason}</p>
+          {upcomingMove && (
+            <span className="viewport-badge">Next: {moves![stepIndex]}</span>
           )}
-        </section>
-      )}
-
-      {!moves && (
-        <section className="solve-area">
-          <button
-            className="primary"
-            disabled={!canSolve}
-            onClick={handleSolveFast}
-            title={!canSolve && !validation.ok ? validation.reason : 'Fast Kociemba solve (typically 20–22 moves, instant).'}
-          >
-            {solveBusy === 'fast' ? 'Solving…' : 'Solve'}
-          </button>
-          <button
-            className="secondary"
-            disabled={!canSolve}
-            onClick={handleSolveTight}
-            title={`Aims for God's Number (≤20 moves). Iterates Kociemba at tighter depths for up to ${TIGHT_DEADLINE_MS / 1000}s.`}
-          >
-            {solveBusy === 'tight' ? 'Tightening…' : 'Solve (tightest)'}
-          </button>
-          {solveBusy === 'tight' && tightInfo && (
-            <span className="tight-progress" role="status" aria-live="polite">
-              baseline {tightInfo.baseline}, best so far {tightInfo.current}
-            </span>
-          )}
-          {solveBusy === 'tight' && (
-            <button className="cancel" onClick={handleCancelTight}>
-              Cancel
+          <div className="view-pad" role="group" aria-label="Turn the view">
+            <button className="icon small" aria-label="Look from above" onClick={() => turnView('up')}>
+              <ArrowIcon dir="up" size={16} />
             </button>
+            <button className="icon small" aria-label="Turn the cube left" onClick={() => turnView('right')}>
+              <ArrowIcon dir="left" size={16} />
+            </button>
+            <button className="icon small" aria-label="Reset the view" onClick={() => turnView('home')}>
+              <HomeIcon size={16} />
+            </button>
+            <button className="icon small" aria-label="Turn the cube right" onClick={() => turnView('left')}>
+              <ArrowIcon dir="right" size={16} />
+            </button>
+            <button className="icon small" aria-label="Look from below" onClick={() => turnView('down')}>
+              <ArrowIcon dir="down" size={16} />
+            </button>
+          </div>
+        </section>
+
+        <aside className="dock">
+          {editable && menuModel && menu ? (
+            <div className="guided-panel">
+              <div className="guided-ring">
+                <GuidedMenu
+                  model={menuModel}
+                  givens={givens}
+                  progress={`Piece ${Math.min(knownPieces + 1, TOTAL_PIECES)} of ${TOTAL_PIECES}`}
+                  onPickColor={(c) => pickColor(menuModel.target, c)}
+                  onPickPiece={(colors) => pickPiece(menuModel.target, colors)}
+                  onClear={() => setStateAndClearMoves(clearSlot(givens, menuModel.target.slot))}
+                  onSkip={() => advanceGuided(givens, menuModel.target.slot)}
+                  onPreview={setPreview}
+                  onClose={closeMenu}
+                  autoFocus={!!menu.viaKeyboard}
+                />
+              </div>
+              <button className="done" onClick={closeMenu}>
+                Done
+              </button>
+            </div>
+          ) : editable ? (
+            <>
+              <div className="palette" role="radiogroup" aria-label="Brush color">
+                {FACES.map((c) => {
+                  const left = remaining[c] ?? 0
+                  return (
+                    <button
+                      key={c}
+                      role="radio"
+                      aria-checked={paint === c}
+                      aria-label={`${COLOR_NAMES[c]}, ${left} left`}
+                      title={`${capitalize(COLOR_NAMES[c])} (${COLOR_NAMES[c][0].toUpperCase()}): ${left} of 8 left`}
+                      className={`swatch${paint === c ? ' active' : ''}${left === 0 ? ' done' : ''}`}
+                      style={{ background: FACE_COLORS[c] }}
+                      onClick={() => setPaint(c)}
+                    >
+                      <span className="swatch-count">{left === 0 ? '✓' : left}</span>
+                    </button>
+                  )
+                })}
+                <button
+                  role="radio"
+                  aria-checked={paint === UNKNOWN}
+                  aria-label="Eraser"
+                  title="Eraser (E)"
+                  className={`swatch erase${paint === UNKNOWN ? ' active' : ''}`}
+                  onClick={() => setPaint(UNKNOWN)}
+                >
+                  <ClearIcon size={18} />
+                </button>
+              </div>
+
+              <section className="validation" aria-live="polite">
+                {editHint && (
+                  <p className="edit-hint" role="alert">
+                    {editHint}
+                  </p>
+                )}
+                {statusLine}
+              </section>
+
+              <div className="actions">
+                {analysis.complete ? (
+                  <>
+                    <button
+                      className="primary"
+                      disabled={!canSolve}
+                      onClick={handleSolveFast}
+                      title={solveBlockedReason ?? 'Fast solve (typically 20–22 moves, instant).'}
+                    >
+                      {solveBusy === 'fast' ? 'Solving…' : 'Solve'}
+                    </button>
+                    <button
+                      className="secondary"
+                      disabled={!canSolve}
+                      onClick={handleSolveTight}
+                      title={`Aims for 20 moves or fewer. Searches for up to ${TIGHT_DEADLINE_MS / 1000}s.`}
+                    >
+                      Solve (tightest)
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    className="primary"
+                    onClick={(e) => startGuided(e.detail === 0)}
+                    title="Go through the pieces one at a time, choosing from what fits"
+                  >
+                    <GuideIcon size={18} /> Guided entry
+                  </button>
+                )}
+              </div>
+            </>
+          ) : null}
+
+          {solveBusy && (
+            <div className="actions">
+              <span className="tight-progress" role="status" aria-live="polite">
+                {solveBusy === 'tight'
+                  ? tightInfo
+                    ? `Tightening… baseline ${tightInfo.baseline}, best so far ${tightInfo.current}`
+                    : 'Tightening…'
+                  : 'Solving…'}
+              </span>
+              {solveBusy === 'tight' && (
+                <button className="cancel" onClick={handleCancelTight}>
+                  Cancel
+                </button>
+              )}
+            </div>
           )}
           {solveError && (
             <p className="error" role="alert">
               {solveError.message}
             </p>
           )}
+
+          {moves && moves.length > 0 && solveMode === 'tight' && tightInfo && tightInfo.baseline > tightInfo.current && (
+            <p className="tight-banner" role="status" aria-live="polite">
+              Found a {tightInfo.current}-move solution: {tightInfo.baseline - tightInfo.current} fewer than the first one found.
+            </p>
+          )}
+          {moves && moves.length > 0 && solveMode === 'tight' && tightInfo && tightInfo.baseline === tightInfo.current && (
+            <p className="tight-banner muted" role="status" aria-live="polite">
+              Nothing shorter than {tightInfo.current} moves turned up within {TIGHT_DEADLINE_MS / 1000}s.
+            </p>
+          )}
+          {moves && moves.length === 0 && (
+            <p className="already-solved" role="status" aria-live="polite">
+              The cube is already solved.{' '}
+              <button className="link-button" onClick={backToEditing}>
+                Edit cube
+              </button>
+            </p>
+          )}
+          {moves && moves.length > 0 && (
+            <Solution
+              moves={moves}
+              stepIndex={stepIndex}
+              setStepIndex={manualSetStep}
+              autoPlay={autoPlay}
+              setAutoPlay={setAutoPlay}
+              playSpeed={playSpeed}
+              setPlaySpeed={setPlaySpeed}
+              onEdit={backToEditing}
+            />
+          )}
+        </aside>
+      </div>
+
+      {showNet && (
+        <section className="flat-view cube-net" aria-label="Flat view">
+          <CubeNet
+            state={shown ? shown.filled : displayState}
+            editable={editable && !menu}
+            onStickerClick={handleStickerClick}
+            onStickerHover={setHoverIndex}
+            hoverIndex={editingHover}
+            brushColor={brushColor}
+            activeIndex={menu ? menu.index : null}
+            highlightIndices={menu ? [...SLOTS[menu.slot].facelets] : highlight}
+            autoIndices={shown?.auto}
+            errorIndices={shown?.errorFacelets}
+            blockedIndices={menu ? EMPTY_SET : blocked}
+            lockedIndices={CENTER_FACELETS}
+          />
         </section>
-      )}
-
-      {moves && moves.length > 0 && solveMode === 'tight' && tightInfo && tightInfo.baseline > tightInfo.current && (
-        <p className="tight-banner" role="status" aria-live="polite">
-          Found a {tightInfo.current}-move solution — saved {tightInfo.baseline - tightInfo.current} vs. the {tightInfo.baseline}-move baseline.
-        </p>
-      )}
-      {moves && moves.length > 0 && solveMode === 'tight' && tightInfo && tightInfo.baseline === tightInfo.current && (
-        <p className="tight-banner muted" role="status" aria-live="polite">
-          Couldn't find anything shorter than {tightInfo.current} moves within {TIGHT_DEADLINE_MS / 1000}s — Kociemba's first solution was already locally optimal.
-        </p>
-      )}
-
-      {moves && moves.length === 0 && (
-        <p className="already-solved" role="status" aria-live="polite">
-          The cube is already solved — no moves needed.
-        </p>
-      )}
-
-      {moves && moves.length > 0 && (
-        <Solution
-          moves={moves}
-          stepIndex={stepIndex}
-          setStepIndex={manualSetStep}
-          autoPlay={autoPlay}
-          setAutoPlay={setAutoPlay}
-          playSpeed={playSpeed}
-          setPlaySpeed={setPlaySpeed}
-        />
       )}
 
       <footer>
@@ -515,6 +847,88 @@ function App() {
   )
 }
 
+/** Guided entry's radial menu: whole pieces or colors, plus Clear / Skip. */
+function GuidedMenu({
+  model,
+  givens,
+  progress,
+  onPickColor,
+  onPickPiece,
+  onClear,
+  onSkip,
+  onPreview,
+  onClose,
+  autoFocus,
+}: {
+  model: MenuModel
+  givens: string
+  progress: string
+  onPickColor: (color: string) => void
+  onPickPiece: (colors: string[]) => void
+  onClear: () => void
+  onSkip: () => void
+  onPreview: (givens: string | null) => void
+  onClose: () => void
+  autoFocus: boolean
+}) {
+  const t = model.target
+  const items: RadialItem[] = []
+  if (model.mode === 'pieces') {
+    for (const o of model.options) {
+      const shown = colorsFromClicked(o, model.k)
+      items.push({
+        key: `${o.piece}:${o.ori}`,
+        label: shown.map((c) => COLOR_NAMES[c]).join(', '),
+        content: <PieceIcon colors={shown} size={34} />,
+        onPick: () => onPickPiece(o.colors),
+        onHover: (on) => onPreview(on ? setSlot(givens, t.slot, o.colors) : null),
+      })
+    }
+  } else {
+    for (const c of model.colors) {
+      items.push({
+        key: c,
+        label: COLOR_NAMES[c],
+        shortcut: COLOR_NAMES[c][0],
+        className: 'radial-swatch',
+        content: <span className="radial-color" style={{ background: FACE_COLORS[c as Face] }} />,
+        onPick: () => onPickColor(c),
+        onHover: (on) => onPreview(on ? applyColor(givens, t, c) : null),
+      })
+    }
+  }
+  if (model.canClear) {
+    items.push({
+      key: 'clear',
+      label: 'Clear this piece',
+      shortcut: 'e',
+      className: 'radial-text',
+      content: 'Clear',
+      onPick: onClear,
+      onHover: (on) => onPreview(on ? clearSlot(givens, t.slot) : null),
+    })
+  }
+  items.push({
+    key: 'skip',
+    label: 'Skip this piece',
+    shortcut: 's',
+    className: 'radial-text',
+    content: 'Skip',
+    onPick: onSkip,
+  })
+  return (
+    <RadialMenu
+      x={0}
+      y={0}
+      modal={false}
+      items={items}
+      title={`${progress} · ${model.title}`}
+      onClose={onClose}
+      autoFocus={autoFocus}
+    />
+  )
+}
+
 function Solution({
   moves,
   stepIndex,
@@ -523,6 +937,7 @@ function Solution({
   setAutoPlay,
   playSpeed,
   setPlaySpeed,
+  onEdit,
 }: {
   moves: string[]
   stepIndex: number
@@ -531,15 +946,21 @@ function Solution({
   setAutoPlay: (next: boolean | ((prev: boolean) => boolean)) => void
   playSpeed: PlaySpeed
   setPlaySpeed: (s: PlaySpeed) => void
+  onEdit: () => void
 }) {
   const completed = stepIndex >= moves.length
   const upcoming = !completed ? parseMove(moves[stepIndex]) : null
   const speeds: PlaySpeed[] = ['slow', 'normal', 'fast']
   return (
     <section className="solution">
-      <h2>
-        Solution: {moves.length} {moves.length === 1 ? 'move' : 'moves'}
-      </h2>
+      <div className="solution-header">
+        <h2>
+          Solution: {moves.length} {moves.length === 1 ? 'move' : 'moves'}
+        </h2>
+        <button onClick={onEdit} title="Hide the solution and go back to editing stickers">
+          Edit cube
+        </button>
+      </div>
       <p className="move-list">
         {moves.map((m, i) => {
           const cls =
@@ -555,6 +976,8 @@ function Solution({
           )
         })}
       </p>
+      {/* Buttons first, in a fixed row, so they don't move as the
+          description below changes length. */}
       <div className="step-controls">
         <button
           onClick={() => setStepIndex(Math.max(0, stepIndex - 1))}
@@ -570,35 +993,37 @@ function Solution({
         >
           {autoPlay ? '⏸ Pause' : '▶ Play'}
         </button>
-        <span className="step-status">
-          {completed ? (
-            <>Solved! All {moves.length} moves applied.</>
-          ) : (
-            <>
-              Move {stepIndex + 1} of {moves.length}
-              {upcoming && <span className="step-detail"> — {describeMove(upcoming)}</span>}
-            </>
-          )}
-        </span>
         <button
           onClick={() => setStepIndex(Math.min(moves.length, stepIndex + 1))}
           disabled={stepIndex >= moves.length}
         >
           Next →
         </button>
+        <div className="speed-controls" role="group" aria-label="Playback speed">
+          {speeds.map((s) => (
+            <button
+              key={s}
+              className={`speed ${s === playSpeed ? 'active' : ''}`}
+              aria-pressed={s === playSpeed}
+              onClick={() => setPlaySpeed(s)}
+            >
+              {s}
+            </button>
+          ))}
+        </div>
       </div>
-      <div className="speed-controls">
-        <span className="speed-label">Speed:</span>
-        {speeds.map((s) => (
-          <button
-            key={s}
-            className={`speed ${s === playSpeed ? 'active' : ''}`}
-            onClick={() => setPlaySpeed(s)}
-          >
-            {s}
-          </button>
-        ))}
-      </div>
+      <p className="step-status" aria-live="polite">
+        {completed ? (
+          <>Solved! All {moves.length} moves applied.</>
+        ) : (
+          <>
+            <strong>
+              Move {stepIndex + 1} of {moves.length}
+            </strong>
+            {upcoming && <span className="step-detail"> — {describeMove(upcoming)}</span>}
+          </>
+        )}
+      </p>
       <p className="step-hint">Tip: ← / → to step, space to play/pause.</p>
     </section>
   )

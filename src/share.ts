@@ -1,4 +1,4 @@
-import { validateState } from './cube'
+import { isWellFormed } from './pieces'
 
 const HASH_KEY = 'state'
 
@@ -10,7 +10,8 @@ export function shareUrl(state: string, base?: string): string {
 
 /**
  * Pull a cube state out of a hash fragment of the form `#state=...` (or
- * `#state=...&other=...`). Returns null if no valid state is encoded.
+ * `#state=...&other=...`). Partially entered states ('?' for unknown
+ * stickers) are allowed. Returns null if nothing usable is encoded.
  */
 export function decodeStateFromHash(hash: string): string | null {
   if (!hash) return null
@@ -19,7 +20,7 @@ export function decodeStateFromHash(hash: string): string | null {
     const [k, v] = part.split('=', 2)
     if (k === HASH_KEY && v) {
       const decoded = decodeURIComponent(v)
-      if (validateState(decoded).ok) return decoded
+      if (isWellFormed(decoded)) return decoded
     }
   }
   return null

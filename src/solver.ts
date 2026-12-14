@@ -89,7 +89,7 @@ export function solveTight(state: string, options: SolveTightOptions = {}): Prom
       type: 'solve-tight',
       state,
       deadlineMs: options.deadlineMs ?? 6000,
-      minDepth: options.minDepth ?? 18,
+      minDepth: options.minDepth ?? 20,
     },
     options.onProgress,
   ) as Promise<Move[]>

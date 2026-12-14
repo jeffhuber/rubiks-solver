@@ -1,7 +1,7 @@
 main {
-  max-width: 960px;
+  max-width: 1180px;
   margin: 0 auto;
-  padding: 1.5rem 1rem 4rem;
+  padding: 0.5rem 0.75rem 3rem;
   font-family: system-ui, -apple-system, sans-serif;
   position: relative;
   transition: outline-color 120ms ease;
@@ -10,41 +10,11 @@ main {
   border-radius: 8px;
 }
 
-main.dragging {
-  outline-color: #0046ad;
-  background: rgba(0, 70, 173, 0.04);
-}
-
-main.dragging::after {
-  content: 'Drop image here to scan';
-  position: fixed;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  pointer-events: none;
-  font-size: 1.5rem;
-  color: #0046ad;
-  font-weight: 500;
-  z-index: 10;
-}
-
 header h1 {
   margin: 0 0 0.25rem;
 }
 
-.tagline {
-  margin: 0 0 1.5rem;
-  color: #555;
-}
 
-.toolbar {
-  display: flex;
-  gap: 0.5rem;
-  align-items: center;
-  margin: 1rem 0;
-  flex-wrap: wrap;
-}
 
 /* Explicit color stops Safari from substituting white text on dark-mode
  * tablets when color-scheme: light dark is engaged but our backgrounds
@@ -106,36 +76,6 @@ button.primary:hover:not(:disabled) {
   color: #0a7c2f;
 }
 
-.cube-area {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 1rem;
-  margin: 1rem 0;
-  align-items: start;
-}
-
-@media (max-width: 720px) {
-  .cube-area {
-    grid-template-columns: 1fr;
-  }
-}
-
-.cube-net {
-  min-width: 0;
-}
-
-.cube-3d {
-  aspect-ratio: 1;
-  background: #f4f5f7;
-  border: 1px solid #e2e4ea;
-  border-radius: 8px;
-  min-height: 280px;
-  cursor: grab;
-}
-
-.cube-3d:active {
-  cursor: grabbing;
-}
 
 .valid {
   color: #0a7c2f;
@@ -227,6 +167,7 @@ button.cancel:hover:not(:disabled) {
 }
 
 .solution {
+  color: #1a1a1a;
   background: #f8f9fb;
   border: 1px solid #e2e4ea;
   border-radius: 8px;
@@ -274,13 +215,24 @@ button.cancel:hover:not(:disabled) {
 .step-controls {
   display: flex;
   align-items: center;
-  gap: 0.75rem;
+  gap: 0.5rem;
   flex-wrap: wrap;
 }
 
+.step-controls .play-toggle {
+  /* Same width for Play and Pause, so Next never shifts. */
+  min-width: 6.5rem;
+}
+
+.step-controls .speed-controls {
+  margin: 0 0 0 auto;
+}
+
 .step-status {
-  font-size: 0.9rem;
-  color: #444;
+  font-size: 0.95rem;
+  color: #333;
+  margin: 0.75rem 0 0;
+  min-height: 1.5em;
 }
 
 .step-detail {
@@ -356,4 +308,538 @@ button.speed.active {
   padding: 0 0.25rem;
   border-radius: 3px;
   font-family: ui-monospace, Menlo, monospace;
+}
+
+/* ---- Sticker editor ---- */
+
+
+.palette {
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+button.swatch {
+  width: 44px;
+  height: 44px;
+  min-height: 44px;
+  padding: 0;
+  border: 2px solid #333;
+  border-radius: 8px;
+}
+
+button.swatch:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
+
+button.swatch.active {
+  outline: 3px solid #1a1a1a;
+  outline-offset: 2px;
+}
+
+button.swatch.erase {
+  width: auto;
+  padding: 0 0.75rem;
+  background: #fff;
+  color: #1a1a1a;
+  border-style: dashed;
+  font-size: 0.85rem;
+}
+
+.hint {
+  color: inherit;
+}
+
+.validation .invalid p {
+  margin: 0.25rem 0;
+}
+
+.validation .invalid ul {
+  margin: 0.25rem 0 0;
+  padding-left: 1.25rem;
+}
+
+.edit-hint {
+  background: #fff7e6;
+  border: 1px solid #ffd591;
+  color: #7a4b00;
+  padding: 0.45rem 0.75rem;
+  border-radius: 4px;
+  margin: 0.5rem 0 0;
+  font-size: 0.9rem;
+}
+
+.solution-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.5rem;
+}
+
+.solution-header h2 {
+  margin: 0;
+}
+
+button.link-button {
+  background: none;
+  border: none;
+  padding: 0 0.25rem;
+  min-height: 0;
+  color: #0046ad;
+  text-decoration: underline;
+  font-size: inherit;
+}
+
+.palette-label {
+  font-size: 0.85rem;
+  margin-right: 0.15rem;
+  opacity: 0.75;
+}
+
+/* ---- Radial sticker menu ---- */
+
+.cube-net {
+  position: relative;
+}
+
+.radial-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+}
+
+.radial {
+  position: absolute;
+  width: 0;
+  height: 0;
+  z-index: 21;
+}
+
+.radial::before {
+  /* Soft disc behind the ring so options read against any sticker. */
+  content: '';
+  position: absolute;
+  width: 220px;
+  height: 220px;
+  left: -110px;
+  top: -110px;
+  border-radius: 50%;
+  background: radial-gradient(rgba(20, 22, 28, 0.55), rgba(20, 22, 28, 0) 70%);
+  pointer-events: none;
+}
+
+button.radial-item {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 46px;
+  height: 46px;
+  min-height: 46px;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid #fff;
+  background: #2a2d34;
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  animation: radial-in 120ms ease-out;
+}
+
+button.radial-item:hover:not(:disabled),
+button.radial-item:focus-visible {
+  background: #3a3e48;
+  outline: 3px solid #0b63ff;
+  outline-offset: 1px;
+}
+
+.radial-color {
+  display: block;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 1px solid rgba(0, 0, 0, 0.4);
+}
+
+button.radial-text {
+  font-size: 0.75rem;
+}
+
+button.radial-close {
+  position: absolute;
+  left: -16px;
+  top: -16px;
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid #fff;
+  background: #1a1c22;
+  color: #fff;
+  font-size: 1.1rem;
+  line-height: 1;
+}
+
+button.radial-close:hover:not(:disabled) {
+  background: #333;
+}
+
+.radial-title {
+  position: absolute;
+  left: 0;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  background: #1a1c22;
+  color: #fff;
+  font-size: 0.8rem;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  pointer-events: none;
+}
+
+@keyframes radial-in {
+  from {
+    opacity: 0;
+    scale: 0.6;
+  }
+}
+
+
+.cube-net {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* ---- Brush counts ---- */
+
+button.swatch {
+  position: relative;
+}
+
+.swatch-count {
+  position: absolute;
+  right: -6px;
+  bottom: -6px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 9px;
+  background: #1a1a1a;
+  color: #fff;
+  font-size: 0.7rem;
+  line-height: 18px;
+  text-align: center;
+  box-sizing: border-box;
+}
+
+button.swatch.done .swatch-count {
+  background: #0a7c2f;
+}
+
+
+/* ==== 3D-first, mobile-first layout ==== */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.25rem 0;
+}
+
+.topbar h1 {
+  margin: 0;
+  font-size: 1.15rem;
+  letter-spacing: -0.01em;
+}
+
+.icon-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.15rem;
+}
+
+button.icon {
+  width: 44px;
+  height: 44px;
+  min-height: 44px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: #2a2d34;
+}
+
+button.icon:hover:not(:disabled) {
+  background: #eef0f3;
+}
+
+button.icon.on {
+  background: #e3ecff;
+  color: #0046ad;
+}
+
+button.icon.small {
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.85);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+}
+
+.status-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  margin: 0 0.4rem;
+  background: #b87a00;
+}
+
+.status-dot.status-ready {
+  background: #0a7c2f;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 1.25rem;
+  transform: translateX(-50%);
+  z-index: 50;
+  margin: 0;
+  max-width: calc(100vw - 2rem);
+  overflow-wrap: anywhere;
+  background: #1a1c22;
+  color: #fff;
+  padding: 0.5rem 0.9rem;
+  border-radius: 999px;
+  font-size: 0.9rem;
+}
+
+.stage {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.viewport {
+  position: relative;
+  height: min(62vh, 100vw);
+  min-height: 300px;
+  background: radial-gradient(circle at 50% 40%, #fbfbfc, #e9ebef);
+  border-radius: 14px;
+  overflow: hidden;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.viewport:active {
+  cursor: grabbing;
+}
+
+.viewport-badge {
+  position: absolute;
+  top: 0.6rem;
+  left: 0.6rem;
+  background: #1a1c22;
+  color: #fff;
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 0.85rem;
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
+}
+
+/* Cross of view buttons in the bottom-right corner. */
+.view-pad {
+  position: absolute;
+  right: 0.6rem;
+  bottom: 0.6rem;
+  display: grid;
+  grid-template-columns: repeat(3, 36px);
+  grid-template-rows: repeat(3, 36px);
+  gap: 2px;
+}
+
+.view-pad > :nth-child(1) { grid-area: 1 / 2; }
+.view-pad > :nth-child(2) { grid-area: 2 / 1; }
+.view-pad > :nth-child(3) { grid-area: 2 / 2; }
+.view-pad > :nth-child(4) { grid-area: 2 / 3; }
+.view-pad > :nth-child(5) { grid-area: 3 / 2; }
+
+.dock {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.dock .palette {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 0.5rem;
+}
+
+.dock button.swatch {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1;
+  max-height: 56px;
+  min-height: 44px;
+  border-radius: 10px;
+  border: 2px solid rgba(0, 0, 0, 0.35);
+}
+
+.dock button.swatch.active {
+  outline: 3px solid #0b63ff;
+  outline-offset: 2px;
+}
+
+.dock button.swatch.erase {
+  width: 100%;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: repeating-linear-gradient(135deg, #fff 0 6px, #eceef2 6px 12px);
+}
+
+.dock .validation {
+  font-size: 0.92rem;
+  line-height: 1.4;
+}
+
+.dock .validation p {
+  margin: 0;
+}
+
+.key-open {
+  display: inline-block;
+  width: 1.15em;
+  height: 1.15em;
+  line-height: 1.15em;
+  text-align: center;
+  border-radius: 3px;
+  background: #4a5263;
+  color: #fff;
+  font-weight: 700;
+  font-size: 0.85em;
+}
+
+.actions {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.actions button.primary {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+}
+
+.actions button.secondary {
+  flex: 1;
+}
+
+/* Guided entry: the ring sits in the dock instead of over the cube. */
+.guided-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.guided-ring {
+  position: relative;
+  width: 100%;
+  height: 250px;
+}
+
+.guided-ring .radial {
+  left: 50% !important;
+  top: 46% !important;
+}
+
+.guided-ring .radial::before {
+  background: radial-gradient(rgba(20, 22, 28, 0.12), rgba(20, 22, 28, 0) 70%);
+}
+
+.guided-ring .radial-title {
+  max-width: calc(100vw - 2rem);
+  white-space: normal;
+  text-align: center;
+  width: max-content;
+}
+
+.guided-panel button.done {
+  align-self: stretch;
+}
+
+.flat-view {
+  margin-top: 1rem;
+  max-width: 560px;
+}
+
+/* Wide screens: cube on the left, controls in a column on the right. */
+@media (min-width: 860px) {
+  main {
+    padding-top: 1rem;
+  }
+
+  .stage {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 360px;
+    align-items: start;
+    gap: 1.25rem;
+  }
+
+  .viewport {
+    height: min(78vh, 720px);
+    position: sticky;
+    top: 1rem;
+  }
+}
+
+@media (max-width: 420px) {
+  .icon-bar {
+    gap: 0;
+  }
+
+  .icon-bar button.icon {
+    width: 40px;
+  }
+
+  .status-dot {
+    margin: 0 0.2rem 0 0.3rem;
+  }
+
+  .view-pad {
+    grid-template-columns: repeat(3, 32px);
+    grid-template-rows: repeat(3, 32px);
+  }
+
+  button.icon.small {
+    width: 32px;
+    height: 32px;
+    min-height: 32px;
+  }
 }
