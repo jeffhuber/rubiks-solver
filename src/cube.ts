@@ -11,6 +11,9 @@ export const FACE_COLORS: Readonly<Record<Face, string>> = {
   B: '#0046ad', // blue
 }
 
+/** Fill for a sticker whose color hasn't been entered yet ('?'). */
+export const UNKNOWN_COLOR = '#d4d6db'
+
 export const SOLVED_STATE: string =
   'UUUUUUUUU' + 'RRRRRRRRR' + 'FFFFFFFFF' + 'DDDDDDDDD' + 'LLLLLLLLL' + 'BBBBBBBBB'
 

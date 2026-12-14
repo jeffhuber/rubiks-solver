@@ -1,7 +1,10 @@
 :root {
   font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   line-height: 1.5;
-  color-scheme: light dark;
+  /* One fixed light theme: the panels and text colors assume it. */
+  color-scheme: light;
+  color: #1a1a1a;
+  background: #fff;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
