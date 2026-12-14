@@ -222,34 +222,6 @@ const FLIP_MESSAGE =
 const PARITY_MESSAGE =
   'Two pieces are swapped with each other, which can\'t happen on a real cube. Usually two edges (or two corners) were entered in each other\'s places.'
 
-function permParity(perm: number[]): number {
-  const seen = new Array(perm.length).fill(false)
-  let cycles = 0
-  for (let i = 0; i < perm.length; i++) {
-    if (seen[i]) continue
-    cycles++
-    for (let j = i; !seen[j]; j = perm[j]) seen[j] = true
-  }
-  return (perm.length - cycles) % 2
-}
-
-/** For a fully assigned cube, the first whole-cube rule it breaks, if any. */
-function globalRuleError(assign: Cand[]): string | null {
-  let twist = 0
-  for (const s of CORNER_IDS) twist += assign[s].ori
-  if (twist % 3 !== 0) return TWIST_MESSAGE
-  let flip = 0
-  for (const s of EDGE_IDS) flip += assign[s].ori
-  if (flip % 2 !== 0) return FLIP_MESSAGE
-  const cp = permParity(CORNER_IDS.map((s) => assign[s].piece))
-  const ep = permParity(EDGE_IDS.map((s) => assign[s].piece - 8))
-  if (cp !== ep) return PARITY_MESSAGE
-  return null
-}
-
-/** Only search exhaustively when the remaining choices are few. */
-const EXACT_SEARCH_MAX_PRODUCT = 4096
-
 /**
  * Narrow candidates using piece uniqueness and the orientation rules.
  * Mutates `cands`. Returns an error, or null when consistent so far.
@@ -361,70 +333,216 @@ function propagate(ctx: Ctx, cands: Cand[][], local: Cand[][]): PieceError | nul
 }
 
 /**
- * When few choices remain, try every completion and keep only candidates
- * that appear in at least one solvable one. This is what catches the
- * permutation-parity rule ("the last two edges can only go one way round").
- * Returns: null = nothing to do / too many choices, 'changed', or an error.
+ * Lowest bits of a mask, below `bit`.
  */
-function exactFilter(cands: Cand[][]): PieceError | 'changed' | null {
-  const free = SLOTS.map((_, s) => s).filter((s) => cands[s].length > 1)
-  let product = 1
-  for (const s of free) {
-    product *= cands[s].length
-    if (product > EXACT_SEARCH_MAX_PRODUCT) return null
+function below(mask: number, bit: number): number {
+  return mask & ((1 << bit) - 1)
+}
+
+function popParity(x: number): number {
+  let p = 0
+  while (x) {
+    x &= x - 1
+    p ^= 1
+  }
+  return p
+}
+
+/**
+ * A memo table reused across searches. Clearing a fresh table on every
+ * call cost more than the search itself, so entries are stamped with a
+ * generation instead and a new search just bumps it.
+ */
+const memoTables = [0, 1].map(() => ({ stamps: new Uint32Array(0), values: new Uint8Array(0), gen: 0 }))
+
+/** `which`: 0 for corners, 1 for edges, so the two searches can't evict each other. */
+function memoBuffer(which: number, size: number) {
+  const t = memoTables[which]
+  if (t.stamps.length < size) {
+    t.stamps = new Uint32Array(size)
+    t.values = new Uint8Array(size)
+    t.gen = 0
+  }
+  if (++t.gen === 0xffffffff) {
+    t.stamps.fill(0)
+    t.gen = 1
+  }
+  const { gen, stamps, values } = t
+  return {
+    has: (k: number) => stamps[k] === gen,
+    get: (k: number) => values[k],
+    set: (k: number, v: number) => {
+      stamps[k] = gen
+      values[k] = v
+    },
+  }
+}
+
+/**
+ * How many states the narrowing pass may visit. Narrowing only feeds
+ * auto-fill (the parity-forced last pieces, a twist forced by the others),
+ * which only matters once the cube is nearly done and the state space is
+ * small; on an open cube, walking every state cost ~5ms per check, and the
+ * brush runs one check per open sticker.
+ */
+const NARROW_MAX_STATES = 1500
+
+type KindSearch = {
+  /** Bit p set: some legal completion of this kind has permutation parity p. */
+  finals: number
+  /** Why there is no legal completion, when `finals` is 0. */
+  failure: string
+  /** For each free slot, the candidates used by a completion whose parity
+   * is in `allowed`; empty when the cube is too open to narrow cheaply. */
+  usable: (allowed: number) => { slot: number; ok: Set<number> }[]
+}
+
+/**
+ * Every way to finish one kind of piece (corners or edges), searched exactly.
+ *
+ * Whether the rest can be finished depends only on which pieces are used,
+ * the orientation sum so far and the permutation parity so far, so those
+ * three are memoized: at most 13 x 4096 x 3 x 2 states, where the plain
+ * search it replaces had to give up on anything but a nearly finished cube.
+ * That giving up is what let a doomed sticker through: every piece looked
+ * fine, but the corner twists could no longer add up, and from then on every
+ * sticker was refused with nothing on screen saying why.
+ *
+ * Parity is tracked by inversions: placing piece p in slot s flips it once
+ * for every placed slot below s and every placed piece below p (mod 2, an
+ * inversion is exactly one of the two), which needs only the two masks.
+ */
+function searchKind(ids: readonly number[], cands: Cand[][], n: number): KindSearch {
+  const base = ids[0]
+  const size = ids.length
+  const fixed = ids.filter((s) => cands[s].length === 1)
+  const free = ids.filter((s) => cands[s].length > 1)
+
+  let slotMask = 0
+  let mask0 = 0
+  let sum0 = 0
+  let par0 = 0
+  for (const s of fixed) {
+    const { piece, ori } = cands[s][0]
+    const ls = s - base
+    const lp = piece - base
+    par0 ^= popParity(below(slotMask, ls)) ^ popParity(below(mask0, lp))
+    slotMask |= 1 << ls
+    mask0 |= 1 << lp
+    sum0 = (sum0 + ori) % n
+  }
+  // Slots already placed when the d-th free slot is filled.
+  const slotsAt: number[] = [slotMask]
+  for (const s of free) slotsAt.push(slotsAt[slotsAt.length - 1] | (1 << (s - base)))
+
+  // The depth is implied by the mask (one piece per step), so it is not
+  // part of the key. Two modes: with and without the orientation rule.
+  const key = (mode: number, mask: number, sum: number, par: number) =>
+    (((mode << size) + mask) * n + sum) * 2 + par
+  const memo = memoBuffer(n === 3 ? 0 : 1, 2 * (1 << size) * n * 2)
+
+  function step(d: number, mask: number, c: Cand) {
+    const lp = c.piece - base
+    const flip = popParity(below(slotsAt[d], free[d] - base)) ^ popParity(below(mask, lp))
+    return { mask: mask | (1 << lp), flip }
   }
 
-  const assign: Cand[] = cands.map((cs) => cs[0])
-  const used = new Set<number>()
-  for (let s = 0; s < SLOTS.length; s++) if (cands[s].length === 1) used.add(cands[s][0].piece)
-
-  if (free.length === 0) {
-    const msg = globalRuleError(assign)
-    return msg ? { message: msg, slots: [] } : null
+  /** Bitmask of final parities reachable from here by a legal completion. */
+  function finish(d: number, mask: number, sum: number, par: number, checkSum: boolean): number {
+    if (d === free.length) return !checkSum || sum === 0 ? 1 << par : 0
+    const k = key(checkSum ? 0 : 1, mask, checkSum ? sum : 0, par)
+    if (memo.has(k)) return memo.get(k)
+    let out = 0
+    for (const c of cands[free[d]]) {
+      if (mask & (1 << (c.piece - base))) continue
+      const nx = step(d, mask, c)
+      out |= finish(d + 1, nx.mask, (sum + c.ori) % n, par ^ nx.flip, checkSum)
+      if (out === 3) break
+    }
+    memo.set(k, out)
+    return out
   }
 
-  const ok: Set<number>[] = free.map(() => new Set())
-  const picks: number[] = new Array(free.length)
-  let any = false
-  let firstError: string | null = null
-  const walk = (depth: number) => {
-    if (depth === free.length) {
-      const msg = globalRuleError(assign)
-      if (msg) {
-        firstError ??= msg
+  const finals = finish(0, mask0, sum0, par0, true)
+  let failure = ''
+  if (finals === 0) {
+    // Pieces fit but orientations can't add up, or they don't even fit.
+    const fits = n > 1 && finish(0, mask0, sum0, par0, false) !== 0
+    failure = fits
+      ? n === 3
+        ? TWIST_MESSAGE
+        : FLIP_MESSAGE
+      : "These stickers can't be finished into a solvable cube. Check the most recently entered pieces."
+  }
+
+  function usable(allowed: number) {
+    const ok = free.map(() => new Set<number>())
+    // Once every candidate from depth d on is known to be usable, nothing
+    // below d can add anything; on an open cube that happens within a few
+    // paths, which is what keeps this pass cheap.
+    const full = (d: number) => ok[d].size === cands[free[d]].length
+    const doneFrom = (d: number) => {
+      for (let i = d; i < free.length; i++) if (!full(i)) return false
+      return true
+    }
+    const seen = new Set<number>()
+    let gaveUp = false
+    const walk = (d: number, mask: number, sum: number, par: number) => {
+      if (gaveUp || d === free.length || doneFrom(d)) return
+      const k = key(0, mask, sum, par)
+      if (seen.has(k)) return
+      seen.add(k)
+      if (seen.size > NARROW_MAX_STATES) {
+        gaveUp = true
         return
       }
-      any = true
-      for (let d = 0; d < free.length; d++) ok[d].add(picks[d])
-      return
+      const cs = cands[free[d]]
+      for (let ci = 0; ci < cs.length; ci++) {
+        const c = cs[ci]
+        if (mask & (1 << (c.piece - base))) continue
+        const nx = step(d, mask, c)
+        const nsum = (sum + c.ori) % n
+        const npar = par ^ nx.flip
+        if ((finish(d + 1, nx.mask, nsum, npar, true) & allowed) === 0) continue
+        ok[d].add(ci)
+        walk(d + 1, nx.mask, nsum, npar)
+        if (gaveUp || doneFrom(d)) return
+      }
     }
-    const s = free[depth]
-    cands[s].forEach((c, ci) => {
-      if (used.has(c.piece)) return
-      used.add(c.piece)
-      assign[s] = c
-      picks[depth] = ci
-      walk(depth + 1)
-      used.delete(c.piece)
-    })
+    walk(0, mask0, sum0, par0)
+    // Too open to narrow cheaply: narrow nothing. That only skips some
+    // auto-fill; whether the cube can still be finished is `finals`,
+    // which is always exact.
+    if (gaveUp) return []
+    return free.map((slot, d) => ({ slot, ok: ok[d] }))
   }
-  walk(0)
 
-  if (!any) {
-    return {
-      message:
-        firstError ??
-        "These stickers can't be finished into a solvable cube. Check the most recently entered pieces.",
-      slots: [],
-    }
-  }
+  return { finals, failure, usable }
+}
+
+/**
+ * Keep only candidates that appear in at least one solvable completion.
+ * Corners and edges are searched separately: twist only involves corners,
+ * flip only edges, and the one rule linking them is that their permutation
+ * parities match. This is what catches a twisted corner, a flipped edge or
+ * a two-piece swap as soon as the sticker that forces it is entered.
+ * Returns: null = nothing to narrow, 'changed', or an error.
+ */
+function exactFilter(cands: Cand[][]): PieceError | 'changed' | null {
+  const corners = searchKind(CORNER_IDS, cands, 3)
+  if (corners.finals === 0) return { message: corners.failure, slots: [] }
+  const edges = searchKind(EDGE_IDS, cands, 2)
+  if (edges.finals === 0) return { message: edges.failure, slots: [] }
+  const allowed = corners.finals & edges.finals
+  if (allowed === 0) return { message: PARITY_MESSAGE, slots: [] }
+
   let changed = false
-  free.forEach((s, d) => {
-    if (ok[d].size < cands[s].length) {
-      cands[s] = cands[s].filter((_, ci) => ok[d].has(ci))
+  for (const { slot, ok } of [...corners.usable(allowed), ...edges.usable(allowed)]) {
+    if (ok.size < cands[slot].length) {
+      cands[slot] = cands[slot].filter((_, ci) => ok.has(ci))
       changed = true
     }
-  })
+  }
   return changed ? 'changed' : null
 }
 
@@ -618,5 +736,22 @@ export function remainingByColor(filled: string): Record<string, number> {
     if (CENTER_FACELETS.has(i) || filled[i] === UNKNOWN) continue
     if (out[filled[i]] !== undefined) out[filled[i]]--
   }
+  return out
+}
+
+/**
+ * For a whole-cube problem (twist, flip, swap) that no single piece owns:
+ * the entered pieces whose clearing alone would make the cube solvable
+ * again. One of them is almost always the mistake, so they are what to
+ * highlight. Empty if the cube has no such problem, or no one piece fixes it.
+ */
+export function suspectSlots(givens: string): number[] {
+  const a = analyze(givens)
+  if (a.errors.length === 0 || a.errors.some((e) => e.slots.length > 0)) return []
+  const out: number[] = []
+  SLOTS.forEach((slot, s) => {
+    if (slot.facelets.every((f) => givens[f] === UNKNOWN)) return
+    if (analyze(clearSlot(givens, s)).errors.length === 0) out.push(s)
+  })
   return out
 }

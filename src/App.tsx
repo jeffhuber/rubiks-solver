@@ -30,6 +30,7 @@ import {
   remainingByColor,
   setFacelet,
   setSlot,
+  suspectSlots,
 } from './pieces'
 import { decodeStateFromHash, shareUrl } from './share'
 import {
@@ -527,18 +528,52 @@ function App() {
   )
   const editingHover = editable && !menu ? hoverIndex : null
 
+  // Whole-cube problems (twist, flip, swap) belong to no one piece, so
+  // point at the entered pieces that could each fix it on their own.
+  const suspects = useMemo(() => (editable ? suspectSlots(givens) : []), [givens, editable])
+  const suspectFacelets = useMemo(
+    () => new Set(suspects.flatMap((s) => SLOTS[s].facelets)),
+    [suspects],
+  )
+  const errorFacelets = useMemo(() => {
+    const base = shown?.errorFacelets ?? EMPTY_SET
+    if (preview || suspectFacelets.size === 0) return base
+    return new Set([...base, ...suspectFacelets])
+  }, [shown, preview, suspectFacelets])
+
+  // Safety net: stickers left, no error shown, yet no open sticker takes any
+  // color. The exact check should make this impossible, but if it ever
+  // happens, say so instead of silently hatching everything. Only checked
+  // when the current brush is blocked everywhere, so it is normally free.
+  const stuck = useMemo(() => {
+    if (!editable || menu || paint === UNKNOWN) return false
+    if (analysis.errors.length > 0 || analysis.unknownCount === 0) return false
+    if (blocked.size < analysis.unknownCount) return false
+    for (let i = 0; i < 54; i++) {
+      if (state[i] !== UNKNOWN) continue
+      if (FACES.some((c) => checkPaint(givens, i, c).ok)) return false
+    }
+    return true
+  }, [editable, menu, paint, analysis, blocked, state, givens])
+
   const decor = editable
     ? {
         activeIndex: menu ? menu.index : null,
         hoverIndex: editingHover,
         highlight: pieceHighlight,
         blocked: menu ? EMPTY_SET : blocked,
-        errors: shown?.errorFacelets ?? EMPTY_SET,
+        errors: errorFacelets,
         auto: shown?.auto ?? EMPTY_SET,
         locked: CENTER_FACELETS,
         brushColor,
       }
     : undefined
+
+  // Undo history isn't kept across reloads; then point at Clear instead.
+  const lastResort =
+    history.length > 0
+      ? 'Not sure? Press Undo to step back through what you entered until this message goes away.'
+      : 'Not sure? The trash button at the top clears every sticker but the centers so you can start over.'
 
   const statusLine = !editable ? null : analysis.errors.length > 0 ? (
     <div className="invalid">
@@ -553,6 +588,35 @@ function App() {
           <li key={i}>{e.message}</li>
         ))}
       </ul>
+      {analysis.errors.every((e) => e.slots.length === 0) && (
+        <ol className="fix-steps">
+          {suspects.length > 0 ? (
+            <li>
+              The {suspects.length === 1 ? 'piece' : `${suspects.length} pieces`} outlined
+              in pink {suspects.length === 1 ? 'is' : 'are'} where the mistake can be: fixing
+              any one of them makes the cube solvable again.
+            </li>
+          ) : (
+            <li>No single piece is to blame, so more than one sticker is off.</li>
+          )}
+          <li>Turn your real cube to match and compare those stickers one by one.</li>
+          <li>
+            Tap a wrong sticker with the right color, or choose the eraser and tap it to clear it.
+          </li>
+          <li>{lastResort}</li>
+        </ol>
+      )}
+    </div>
+  ) : stuck ? (
+    <div className="invalid">
+      <p>
+        {analysis.unknownCount} sticker{analysis.unknownCount === 1 ? '' : 's'} left, but none
+        of them can take any color. Something entered earlier doesn't match a real cube.
+      </p>
+      <ol className="fix-steps">
+        <li>Choose the eraser and clear any piece you're not sure of, then paint it again.</li>
+        <li>{lastResort}</li>
+      </ol>
     </div>
   ) : analysis.unknownCount > 0 ? (
     <p className="hint">
@@ -827,7 +891,7 @@ function App() {
             activeIndex={menu ? menu.index : null}
             highlightIndices={menu ? [...SLOTS[menu.slot].facelets] : highlight}
             autoIndices={shown?.auto}
-            errorIndices={shown?.errorFacelets}
+            errorIndices={errorFacelets}
             blockedIndices={menu ? EMPTY_SET : blocked}
             lockedIndices={CENTER_FACELETS}
           />

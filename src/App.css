@@ -843,3 +843,13 @@ button.icon.small {
     min-height: 32px;
   }
 }
+
+.validation .fix-steps {
+  margin: 0.5em 0 0;
+  padding-left: 1.4em;
+  font-size: 0.9rem;
+}
+
+.validation .fix-steps li + li {
+  margin-top: 0.25em;
+}
